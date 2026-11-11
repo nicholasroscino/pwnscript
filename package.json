@@ -1,0 +1,26 @@
+{
+  "name": "pwnscript",
+  "version": "0.1.0",
+  "description": "Lightweight pwntools-inspired exploitation library for TypeScript/Node (Linux x86_64)",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "pwn",
+    "ctf",
+    "exploitation",
+    "pwntools",
+    "tubes"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
