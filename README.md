@@ -16,9 +16,9 @@ npm test        # node --test (built target + real binaries + real gdb/tmux)
 ```ts
 import { process, remote, p32, p64, u64, gdb, Elf, log } from 'pwnscript';
 
-const io = process('./vuln');            // or: remote('127.0.0.1', 1337)
+const io = await process('./vuln');            // or: remote('127.0.0.1', 1337)
 log.info('connected');
-io.send(p64(0xdeadbeefcafebaben));
+io.send(p64(0xdeadbeefcafebaben));             // tube I/O is sync by default
 io.recvuntil('Give me: ');
 io.recvline();
 
@@ -30,16 +30,42 @@ log.success('got:', elf.got.get('printf'), 'plt:', elf.plt.get('printf'));
 
 ### Tubes
 
+Tubes are **synchronous by default** — exploit code reads top-to-bottom, no
+`await` on tube calls:
+
 ```ts
 interface Tube {
   send(data: Buffer | string): void;
-  recv(n?: number, timeout?: number): Promise<Buffer>;      // ≤ n bytes; short/empty on timeout
-  recvuntil(delim: Buffer | string, timeout?: number): Promise<Buffer>;  // inclusive
-  recvline(timeout?: number): Promise<Buffer>;              // recvuntil('\n')
-  interactive(opts?: { raw?: boolean }): Promise<void>;      // pwntools-style cooked session; Ctrl-C/Ctrl-D return control
+  recv(n?: number, timeout?: number): Buffer;                // ≤ n bytes; short/empty on timeout
+  recvuntil(delim: Buffer | string, timeout?: number): Buffer;  // inclusive
+  recvline(timeout?: number): Buffer;                        // recvuntil('\n')
+  interactive(opts?: { raw?: boolean }): Promise<void>;      // pwntools-style cooked session
   close(): void;
 }
+
+const io = await process('./vuln');      // spawn is async; everything after is sync
+io.send(p64(0xdeadbeefcafebaben));
+const leak = io.recvuntil('Give me: ');
 ```
+
+Prefer Promise-style I/O (e.g. in a web backend or concurrent script)? Opt in
+per tube with `{ async: true }`; your old `await`s keep working:
+
+```ts
+const io = await process('./vuln', [], { async: true });
+const line = await io.recvline();
+```
+
+Sync-mode caveats (inherent to blocking reads on a Node event loop):
+
+- A blocked `recv*` spins the event loop: no timers, no socket callbacks, no
+  other async work completes while it waits. This is exactly what an exploit
+  script wants, and interactive() still works (it pumps the loop between
+  reads), but keep helpers on separate *processes* — a server started inside
+  the same process will deadlock.
+- Writes go through a blocking fd path (`writeSync`) so data can't be stuck
+  behind an event loop that never spins; output from a target like `cat` is
+  interleaved automatically to avoid deadlock.
 
 - `interactive()` keeps your terminal in cooked mode: your tty echoes and
   line-edits, and the whole line is forwarded on Enter. Ctrl-C or Ctrl-D ends
@@ -70,6 +96,8 @@ p32(0x41424344, 'be')
 p64(0x1122334455667788n)
 u32(b), u64(b)
 p32All([1, 2, 3])        // pack consecutive words
+ljust(buf, 32, 0x90)     // pwntools-style pad: pad-left/right to n bytes
+rjust(buf, 32, 0x90)
 ```
 
 64-bit values are always `bigint` — no precision loss above 2^53.
@@ -162,6 +190,7 @@ p.failure('failed');          // same line, error marker
 | stderr policy in `process` | Discard by default; `stderr: 'merge'` opts into the recv stream |
 | `recv(n)` on timeout | Return short/empty buffer (pwntools behavior) |
 | Terminal config for gdb | Explicit only — `gdb.terminal = [...]` in pwntools style; no guessing |
+| Sync vs async I/O | Sync by default (exploit-script ergonomics); `{ async: true }` opts back into Promise I/O |
 
 ## Out of scope (v1)
 

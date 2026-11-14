@@ -2,8 +2,11 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const { ByteAccumulator, Tube, TimeoutError, EOFError, process, remote } = require('..');
 
-/** Test tube whose feed is manually driven. */
+/** Test tube whose feed is manually driven (no real fd, so async mode). */
 class TestTube extends Tube {
+  constructor() {
+    super({ async: true });
+  }
   send() {}
   _closeTransport() {}
   feed(data) {
@@ -165,6 +168,101 @@ test('process tube: stderr merged on request', async () => {
   }
 });
 
+/* ----- synchronous mode (default) ----- */
+
+test('sync: recvuntil blocks until the delimiter arrives', () => {
+  const io = process('/bin/sh', ['-c', 'sleep 0.3; echo hello-sync']);
+  const t0 = Date.now();
+  assert.deepEqual(io.recvline(), Buffer.from('hello-sync\n'));
+  assert.ok(Date.now() - t0 >= 250, 'blocked for the sleep duration');
+  io.close();
+});
+
+test('sync: send/recvline roundtrip against /bin/cat', () => {
+  const io = process('/bin/cat');
+  io.send('hello\n');
+  assert.deepEqual(io.recvline(), Buffer.from('hello\n'));
+  io.send('again\n');
+  assert.deepEqual(io.recvline(), Buffer.from('again\n'));
+  io.close();
+});
+
+test('sync: recv timeout returns drained buffer without throwing', () => {
+  const io = process('/bin/cat');
+  const t0 = Date.now();
+  assert.equal(io.recv(10, 0.3).length, 0);
+  assert.ok(Date.now() - t0 >= 250, 'waited out the timeout');
+  io.close();
+});
+
+test('sync: recvuntil timeout throws TimeoutError', () => {
+  const io = process('/bin/cat');
+  assert.throws(() => io.recvuntil('X', 0.25), TimeoutError);
+  io.close();
+});
+
+test('sync: EOF after delimiter flushes, then errors/empties like async', () => {
+  const io = process('/bin/sh', ['-c', 'echo once']);
+  assert.deepEqual(io.recvline(), Buffer.from('once\n'));
+  assert.deepEqual(io.recv(10), Buffer.alloc(0)); // EOF: empty, no throw
+  assert.throws(() => io.recvline(), EOFError);
+  io.close();
+});
+
+test('sync: data after EOF-marker in same read still finds delimiter', () => {
+  const io = process('/bin/sh', ['-c', 'printf "has\\n"']);
+  assert.deepEqual(io.recvline(), Buffer.from('has\n'));
+  io.close();
+});
+
+test('sync: partial chunk boundaries reassemble (cat echoes big blob)', () => {
+  const io = process('/bin/cat');
+  const blob = 'x'.repeat(200000) + 'END-marker';
+  io.send(blob);
+  assert.deepEqual(io.recvuntil('END-marker'), Buffer.from(blob));
+  io.close();
+});
+
+test('sync: remote tube against an external line echo server', async () => {
+  // The server must live in its own process: a same-process test server can
+  // never run while a sync recv blocks the loop.
+  const nodeBin = require('node:process').execPath;
+  const srv = process(nodeBin, [
+    '-e',
+    `const net=require('net');const srv=net.createServer((s)=>{s.on('data',(b)=>s.write(Buffer.concat([b,Buffer.from('sync-echoed\\n')])));});srv.listen(0,'127.0.0.1',()=>process.stdout.write(String(srv.address().port)+'\\n'))`,
+  ], []);
+  const t0 = Date.now();
+  let port = '';
+  while (Date.now() - t0 < 3000) {
+    const chunk = srv.recv(64, 0.2);
+    if (chunk.length > 0) {
+      port += chunk.toString();
+      if (port.includes('\n')) break;
+    }
+  }
+  port = port.trim();
+  assert.ok(/^\d+$/.test(port), 'echo server reported a port');
+  try {
+    const io = await remote('127.0.0.1', Number(port));
+    io.send('ping');
+    assert.deepEqual(io.recvline(), Buffer.from('pingsync-echoed\n'));
+    io.close();
+  } finally {
+    srv.close();
+  }
+});
+
+/* ----- async opt-in still available ----- */
+
+test('async mode: recvuntil resolves/rejects like before', async () => {
+  const io = process('/bin/cat', [], { async: true });
+  const p = io.recvuntil('DONE');
+  io.send('some DONE');
+  assert.deepEqual(await p, Buffer.from('some DONE'));
+  await assert.rejects(io.recvuntil('NEVER', 0.15), TimeoutError);
+  io.close();
+});
+
 /* ----- remote tube (echo server) ----- */
 
 const net = require('net');
@@ -179,12 +277,13 @@ test('remote tube against a line echo server', async () => {
   const port = server.address().port;
 
   try {
-    const io = await remote('127.0.0.1', port);
+    // Same-process test server needs the event loop → async mode
+    const io = await remote('127.0.0.1', port, { async: true });
     io.send('ping');
     assert.deepEqual(await io.recvline(), Buffer.from('pingechoed\n'));
 
     // second connection
-    const io2 = await remote('127.0.0.1', port);
+    const io2 = await remote('127.0.0.1', port, { async: true });
     io2.send('q');
     assert.deepEqual(await io2.recvline(), Buffer.from('qechoed\n'));
     io2.close();
@@ -204,7 +303,7 @@ test('remote tube connects and EOFs cleanly when server closes', async () => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   try {
-    const io = await remote('127.0.0.1', port);
+    const io = await remote('127.0.0.1', port, { async: true });
     assert.deepEqual(await io.recvline(), Buffer.from('bye\n'));
     // next recv returns empty buffer at EOF
     assert.deepEqual(await io.recv(10), Buffer.alloc(0));

@@ -52,11 +52,21 @@ export interface GdbOptions extends ProcessOptions {}
  * given gdbscript (auto-continued), and return a tube connected to the
  * target's stdio.
  */
+export function debug(
+  target: string,
+  gdbscript?: string,
+  options?: GdbOptions & { async?: false },
+): Promise<ProcessTube>;
+export function debug(
+  target: string,
+  gdbscript: string | undefined,
+  options: GdbOptions & { async: true },
+): Promise<ProcessTube<true>>;
 export async function debug(
   target: string,
   gdbscript?: string,
   options: GdbOptions = {},
-): Promise<ProcessTube> {
+): Promise<ProcessTube<boolean>> {
   const port = await findFreePort();
   const absolute = target.startsWith('/') ? target : `${cwd()}/${target}`;
   const gdbLines = buildGdbScriptLines(absolute, port, gdbscript);
