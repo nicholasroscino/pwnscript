@@ -42,9 +42,9 @@ export interface Symbol {
   /** absolute address, bigint even for 32-bit */
   value: bigint;
   size: bigint;
-  /** STB_ binding (info & 0xf) */
+  /** STB_ binding (info >> 4) */
   bind: number;
-  /** STT_ type (info >> 4) */
+  /** STT_ type (info & 0xf) */
   type: number;
   shndx: number;
 }

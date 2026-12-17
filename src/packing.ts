@@ -11,17 +11,18 @@ export type Endian = 'le' | 'be';
 /** Pack a 32-bit value. Accepts number or bigint (e.g. from u64). */
 export function p32(x: number | bigint, endian: Endian = 'le'): Buffer {
   const b = Buffer.allocUnsafe(4);
-  const v = typeof x === 'bigint' ? Number(x & 0xffffffffn) : x;
-  if (endian === 'be') b.writeUInt32BE(v >>> 0);
-  else b.writeUInt32LE(v >>> 0);
+  const v = typeof x === 'bigint' ? Number(BigInt.asUintN(32, x)) : x >>> 0;
+  if (endian === 'be') b.writeUInt32BE(v);
+  else b.writeUInt32LE(v);
   return b;
 }
 
 /** Pack a 64-bit value as bigint (required to stay lossless above 2^53). */
 export function p64(x: bigint, endian: Endian = 'le'): Buffer {
   const b = Buffer.allocUnsafe(8);
-  if (endian === 'be') b.writeBigUInt64BE(x);
-  else b.writeBigUInt64LE(x);
+  const v = BigInt.asUintN(64, x);
+  if (endian === 'be') b.writeBigUInt64BE(v);
+  else b.writeBigUInt64LE(v);
   return b;
 }
 
@@ -47,12 +48,15 @@ export function rjust(b: Buffer, n: number, fill: number | Buffer = 0x00): Buffe
 
 function pad(b: Buffer, n: number, fill: number | Buffer, left: boolean): Buffer {
   if (b.length >= n) return b;
+  if (typeof fill !== 'number' && fill.length === 0) {
+    throw new Error('pad: fill buffer must not be empty');
+  }
   const padLen = n - b.length;
   const out = Buffer.alloc(n);
   const at = left ? 0 : b.length;
   const stop = left ? padLen : n;
   if (typeof fill === 'number') {
-    out.fill(fill, at, n);
+    out.fill(fill, at, stop);
   } else {
     for (let i = at; i < stop; i += fill.length) {
       fill.copy(out, i, 0, Math.min(fill.length, stop - i));

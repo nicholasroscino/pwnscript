@@ -1,5 +1,5 @@
 import fs from 'fs';
-import { BinReader } from './reader';
+import { BinReader, readCString } from './reader';
 import * as E32 from './elf32';
 import * as E64 from './elf64';
 import type { ElfHeader, SectionHeader, Symbol, Reloc } from './types';
@@ -52,13 +52,19 @@ export class Elf {
     }
     const elfClass: 32 | 64 = eiClass === 1 ? 32 : 64;
     const endian: 'le' | 'be' = eiData === 1 ? 'le' : 'be';
+    const minEhdrSize = elfClass === 32 ? 52 : 64;
+    if (buf.length < minEhdrSize) {
+      throw new Error(`truncated ELF header: expected at least ${minEhdrSize} bytes`);
+    }
 
     this.path = path;
     const r = new BinReader(buf, endian);
     // e_ident (first 16 bytes) handled above; the class-specific header parse starts after it.
     r.seek(16);
     this.header =
-      elfClass === 32 ? E32.parseHeader32(r, endian) : E64.parseHeader64(r, endian);
+      elfClass === 32
+        ? E32.parseHeader32(r, endian)
+        : E64.parseHeader64(r, endian);
 
     this.secList = this.parseSections(buf, endian, elfClass);
     this.sections = new Map();
@@ -71,7 +77,7 @@ export class Elf {
 
     this.symbols = this.buildSymbolsMap();
     this.got = this.buildGot();
-    this.plt = this.buildPlt(elfClass);
+    this.plt = this.buildPlt();
   }
 
   getSection(name: string): SectionHeader | undefined {
@@ -85,25 +91,32 @@ export class Elf {
     return getFileRange(this.buf, sec.offset, sec.size);
   }
 
-  private parseSections(buf: Buffer, endian: 'le' | 'be', elfClass: 32 | 64): SectionHeader[] {
+  private parseSections(
+    buf: Buffer,
+    endian: 'le' | 'be',
+    elfClass: 32 | 64,
+  ): SectionHeader[] {
     const h = this.header;
     const shoff = Number(h.shoff);
-    if (shoff === 0) return [];
+    if (shoff === 0 || h.shnum === 0 || h.shentsize === 0) return [];
     const entsize = h.shentsize;
+    if (shoff < 0 || shoff + h.shnum * entsize > buf.length) {
+      throw new Error('truncated ELF section header table');
+    }
+    const r = new BinReader(buf, endian);
     const out: SectionHeader[] = [];
     for (let i = 0; i < h.shnum; i++) {
-      const r = new BinReader(buf, endian);
       r.seek(shoff + i * entsize);
       out.push(elfClass === 32 ? E32.parseSection32(r) : E64.parseSection64(r));
     }
 
     // Resolve names from the section-header string table (shstrndx).
     const shstrndx = h.shstrndx;
-    if (shstrndx < out.length) {
+    if (shstrndx > 0 && shstrndx < out.length) {
       const shstr = out[shstrndx];
       const bytes = getFileRange(buf, shstr.offset, shstr.size);
       for (const sec of out) {
-        sec.name = readString(bytes, sec.nameIdx);
+        sec.name = readCString(bytes, sec.nameIdx);
       }
     }
     return out;
@@ -140,7 +153,12 @@ export class Elf {
   ): Map<string, Reloc[]> {
     const rels = new Map<string, Reloc[]>();
     for (const sec of this.secList) {
-      if (sec.name !== '.rela.plt' && sec.name !== '.rel.plt' && sec.name !== '.rela.dyn' && sec.name !== '.rel.dyn') {
+      if (
+        sec.name !== '.rela.plt' &&
+        sec.name !== '.rel.plt' &&
+        sec.name !== '.rela.dyn' &&
+        sec.name !== '.rel.dyn'
+      ) {
         continue;
       }
       const withAddend = sec.name.startsWith('.rela');
@@ -158,9 +176,15 @@ export class Elf {
   private buildSymbolsMap(): Map<string, bigint> {
     const out = new Map<string, bigint>();
     // Prefer .symtab (richer); fall back to .dynsym (stripped binaries).
-    const src = this.symbolTables.get('.symtab') ?? this.symbolTables.get('.dynsym') ?? [];
+    const src =
+      this.symbolTables.get('.symtab') ??
+      this.symbolTables.get('.dynsym') ??
+      [];
     for (const sym of src) {
-      if (sym.name.length > 0) out.set(sym.name, sym.value);
+      // Skip unnamed and undefined (SHN_UNDEF = 0) symbols so imported
+      // placeholders don't pollute elf.symbols or overwrite defined entries.
+      if (sym.name.length === 0 || sym.shndx === 0) continue;
+      out.set(sym.name, sym.value);
     }
     return out;
   }
@@ -170,10 +194,10 @@ export class Elf {
     const dynsym = this.symbolTables.get('.dynsym') ?? [];
     for (const secName of ['.rela.plt', '.rel.plt']) {
       const relocs = this.relocations.get(secName);
-      if (! relocs) continue;
+      if (!relocs) continue;
       for (const reloc of relocs) {
         // R_X86_64_JUMP_SLOT = 7, R_386_JUMP_SLOT = 7 — same code, both archs.
-        if (reloc.type !== 7) continue;
+        if (reloc.type !== E64.R_X86_64_JUMP_SLOT) continue;
         const sym = dynsym[reloc.symIdx];
         if (!sym || sym.name.length === 0) continue;
         out.set(sym.name, reloc.offset);
@@ -187,25 +211,24 @@ export class Elf {
    * presence shifts offsets), so callers should treat these as approximations.
    * elf.got[name] is the reliable primitive.
    */
-  private buildPlt(elfClass: 32 | 64): Map<string, bigint> {
-    void elfClass;
+  private buildPlt(): Map<string, bigint> {
     const out = new Map<string, bigint>();
     const stride = 16n;
     const pltSec = this.sections.get('.plt');
-    if (!pltSec) return out;
     const pltSec2 = this.sections.get('.plt.sec');
+    if (!pltSec && !pltSec2) return out;
     const dynsym = this.symbolTables.get('.dynsym') ?? [];
     let relIdx = 0;
     for (const secName of ['.rela.plt', '.rel.plt']) {
       const relocs = this.relocations.get(secName);
-      if (! relocs) continue;
+      if (!relocs) continue;
       for (const reloc of relocs) {
-        if (reloc.type !== 7) continue;
+        if (reloc.type !== E64.R_X86_64_JUMP_SLOT) continue;
         const sym = dynsym[reloc.symIdx];
         if (!sym || sym.name.length === 0) continue;
         const stubAddr = pltSec2
           ? pltSec2.addr + stride * BigInt(relIdx)
-          : pltSec.addr + stride * (BigInt(relIdx) + 1n);
+          : pltSec!.addr + stride * (BigInt(relIdx) + 1n);
         out.set(sym.name, stubAddr);
         relIdx += 1;
       }
@@ -221,11 +244,4 @@ function getFileRange(buf: Buffer, offset: number, size: number): Buffer {
   const hi = Math.min(buf.length, offset + size);
   if (hi <= lo) return Buffer.alloc(0);
   return buf.subarray(lo, hi);
-}
-
-function readString(strtab: Buffer, idx: number): string {
-  if (idx >= strtab.length) return '';
-  let end = strtab.indexOf(0, idx);
-  if (end === -1) end = strtab.length;
-  return strtab.subarray(idx, end).toString('latin1');
 }

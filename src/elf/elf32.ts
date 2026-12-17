@@ -1,4 +1,4 @@
-import type { BinReader } from './reader';
+import { readCString, type BinReader } from './reader';
 import type { ElfHeader, SectionHeader, Symbol, Reloc } from './types';
 
 /* ELF32 struct parsers. Field widths per the ELF32 spec:
@@ -89,16 +89,15 @@ export function parseSymbols32(symBytes: Buffer, strBytes: Buffer, endian: 'le' 
     const value = u32(symBytes, off + 4);
     const size = u32(symBytes, off + 8);
     const stInfo = symBytes.readUInt8(off + 12);
-    const stOther = symBytes.readUInt8(off + 13);
     const shndx = u16(symBytes, off + 14);
-    const name = readName(strBytes, nameIdx);
+    const name = readCString(strBytes, nameIdx);
     syms.push({
       name,
       value: BigInt(value >>> 0),
       size: BigInt(size >>> 0),
-      bind: stInfo & 0x0f,
-      type: stInfo >> 4,
-      shndx: stOther,
+      bind: stInfo >> 4,
+      type: stInfo & 0x0f,
+      shndx,
     });
   }
   return syms;
@@ -122,11 +121,4 @@ export function parseRelocs32(bytes: Buffer, withAddend: boolean, endian: 'le' |
     });
   }
   return rels;
-}
-
-function readName(strBytes: Buffer, idx: number): string {
-  if (idx >= strBytes.length) return '';
-  let end = strBytes.indexOf(0, idx);
-  if (end === -1) end = strBytes.length;
-  return strBytes.subarray(idx, end).toString('latin1');
 }

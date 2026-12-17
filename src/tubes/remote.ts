@@ -1,6 +1,6 @@
 import net from 'net';
-import { writeSync } from 'fs';
-import { Tube, sleepSync } from './tube';
+import { Tube } from './tube';
+import { sleepSync, tryReadSync, tryWriteSync } from './sync';
 
 /**
  * Tube backed by a TCP socket (net.connect).
@@ -35,25 +35,31 @@ export class RemoteTube<Async extends boolean = false> extends Tube<Async> {
     }
     // Sync mode: fd-level blocking write. Node's writable layer queues
     // writes for the event loop, which a blocking sync recv starves — the
-    // fd path is pwntools-like (blocking os.write).
+    // fd path is pwntools-like (blocking os.write), with incoming bytes
+    // drained on EAGAIN so bidirectional echo peers cannot deadlock us.
     const fd = this._syncFd();
+    const rbuf = Buffer.allocUnsafe(0x10000);
     let off = 0;
     while (off < b.length) {
       let w: number;
       try {
-        w = writeSync(fd, b, off, b.length - off, null);
+        w = tryWriteSync(fd, b, off, b.length - off);
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
-        if (code === 'EPIPE') {
+        if (code === 'EPIPE' || code === 'ECONNRESET') {
           throw new Error('remote tube: socket is closed');
         }
-        if (code !== 'EAGAIN') throw e;
-        w = -1;
+        throw e;
       }
       if (w > 0) {
         off += w;
+        continue;
+      }
+      // Kernel send buffer full: drain incoming data while waiting for the peer.
+      const got = tryReadSync(fd, rbuf);
+      if (got > 0) {
+        this.feedData(rbuf.subarray(0, got));
       } else {
-        // kernel send buffer full: peer consumes at its own pace
         sleepSync(1);
       }
     }

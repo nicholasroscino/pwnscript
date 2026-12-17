@@ -67,10 +67,15 @@ export class BinReader {
 
   /** NUL-terminated string starting at `offset` (does not move the cursor). */
   readCString(offset: number): string {
-    if (offset >= this.buf.length) return '';
-    const z = this.buf.indexOf(0, offset);
-    const end = z === -1 || z < offset ? this.buf.length : z;
-    // latin1 keeps byte values intact for names that aren't valid UTF-8.
-    return this.buf.subarray(offset, end).toString('latin1');
+    return readCString(this.buf, offset);
   }
+}
+
+/** Read a NUL-terminated latin1 string from `buf` starting at `offset`. */
+export function readCString(buf: Buffer, offset: number): string {
+  if (offset < 0 || offset >= buf.length) return '';
+  const z = buf.indexOf(0, offset);
+  const end = z === -1 ? buf.length : z;
+  // latin1 keeps byte values intact for names that aren't valid UTF-8.
+  return buf.subarray(offset, end).toString('latin1');
 }

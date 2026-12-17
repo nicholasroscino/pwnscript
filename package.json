@@ -4,9 +4,13 @@
   "description": "Lightweight pwntools-inspired exploitation library for TypeScript/Node (Linux x86_64)",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsc",
-    "test": "node --test test/*.test.js"
+    "test": "npm run build && node --test test/*.test.js"
   },
   "keywords": [
     "pwn",

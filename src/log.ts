@@ -6,6 +6,7 @@
  */
 
 const RESET = '\x1b[0m';
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const C = {
   blue: (s: string) => `\x1b[34m${s}${RESET}`,
   green: (s: string) => `\x1b[32m${s}${RESET}`,
@@ -18,6 +19,10 @@ function colorize(fn: (s: string) => string, s: string): string {
   return process.stdout.isTTY ? fn(s) : s;
 }
 
+function visibleLength(s: string): number {
+  return s.replace(ANSI_RE, '').length;
+}
+
 function clearLine(): void {
   if (process.stdout.isTTY) {
     process.stdout.clearLine(0);
@@ -25,14 +30,27 @@ function clearLine(): void {
   }
 }
 
-function json(v: unknown): string {
+function formatValue(v: unknown): string {
   if (v === undefined) return '';
   if (typeof v === 'string') return v;
+  if (typeof v === 'bigint') return `0x${v.toString(16)}`;
   try {
-    return JSON.stringify(v) ?? String(v);
+    return (
+      JSON.stringify(v, (_k, val) =>
+        typeof val === 'bigint' ? `0x${val.toString(16)}` : val,
+      ) ?? String(v)
+    );
   } catch {
     return String(v);
   }
+}
+
+function formatExtras(extras: unknown[]): string {
+  const parts: string[] = [];
+  for (const v of extras) {
+    if (v !== undefined) parts.push(formatValue(v));
+  }
+  return parts.join(' ');
 }
 
 export type Level = 'debug' | 'info' | 'success' | 'warn' | 'error';
@@ -45,11 +63,16 @@ const LEVEL_ORDER: Record<Level, number> = {
   error: 4,
 };
 
-let minLevel: Level = 'debug';
+let minLevel: Level = 'info';
 
-function emit(msg: string, extra?: unknown, level: Level = 'info'): void {
-  if (LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return;
-  const suffix = extra !== undefined ? colorize(C.gray, ` ${json(extra)}`) : '';
+function shouldLog(level: Level): boolean {
+  return LEVEL_ORDER[level] >= LEVEL_ORDER[minLevel];
+}
+
+function emit(msg: string, extras: unknown[], level: Level = 'info'): void {
+  if (!shouldLog(level)) return;
+  const formatted = formatExtras(extras);
+  const suffix = formatted.length > 0 ? colorize(C.gray, ` ${formatted}`) : '';
   process.stdout.write(`${msg}${suffix}\n`);
 }
 
@@ -57,9 +80,9 @@ export interface ProgressHandle {
   /** Rewrite the in-flight progress line with a new status message. */
   status(msg: string): void;
   /** Rewrite the line in place with a success marker and finish it. */
-  success(msg: string, extra?: unknown): void;
+  success(msg: string, ...extra: unknown[]): void;
   /** Rewrite the line in place with an error marker and finish it. */
-  failure(msg: string, extra?: unknown): void;
+  failure(msg: string, ...extra: unknown[]): void;
   /** Finish the line as-is. */
   close(): void;
 }
@@ -70,13 +93,15 @@ class Progress implements ProgressHandle {
 
   constructor(msg: string) {
     this.msg = msg;
-    this.paint(false, colorize(C.gray, `[*] `));
+    if (shouldLog('info')) {
+      this.paint(false, colorize(C.gray, '[*] '));
+    }
   }
 
   /**
    * Paint (or repaint) the current line. When `final`, end with newline and
-   * release the line. Before that, the line stays "live" so the next paint
-   * rewrites it in place instead of printing a new one.
+   * release the line. Before that, the line stays "live" (no trailing newline
+   * on TTY) so the next paint rewrites it in place instead of printing a new one.
    */
   private paint(final: boolean, tagStr: string, textOverride?: string): void {
     const text = textOverride ?? this.msg;
@@ -92,35 +117,43 @@ class Progress implements ProgressHandle {
     }
     // Truncate to fit the terminal width so the cursor stays on this line.
     const width = process.stdout.columns || 80;
-    const maxLen = Math.max(1, width - tagStr.length - 1);
+    const maxLen = Math.max(1, width - visibleLength(tagStr) - 1);
     const shown = text.length > maxLen ? text.slice(0, maxLen - 1) + '…' : text;
     clearLine();
-    process.stdout.write(`${tagStr}${shown}\n`);
+    process.stdout.write(`${tagStr}${shown}`);
   }
 
   status(msg: string): void {
     if (this.closed) return;
     this.msg = msg;
+    if (shouldLog('info')) {
+      this.paint(false, colorize(C.gray, '[*] '));
+    }
   }
 
-  success(msg: string, extra?: unknown): void {
+  success(msg: string, ...extra: unknown[]): void {
     if (this.closed) return;
     this.closed = true;
-    const text = extra !== undefined ? `${msg} ${json(extra)}` : msg;
-    this.paint(true, colorize(C.green, `[+] `), text);
+    if (!shouldLog('success')) return;
+    const formatted = formatExtras(extra);
+    const text = formatted.length > 0 ? `${msg} ${formatted}` : msg;
+    this.paint(true, colorize(C.green, '[+] '), text);
   }
 
-  failure(msg: string, extra?: unknown): void {
+  failure(msg: string, ...extra: unknown[]): void {
     if (this.closed) return;
     this.closed = true;
-    const text = extra !== undefined ? `${msg} ${json(extra)}` : msg;
-    this.paint(true, colorize(C.red, `[-] `), text);
+    if (!shouldLog('error')) return;
+    const formatted = formatExtras(extra);
+    const text = formatted.length > 0 ? `${msg} ${formatted}` : msg;
+    this.paint(true, colorize(C.red, '[-] '), text);
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.paint(true, colorize(C.gray, `[*] `));
+    if (!shouldLog('info')) return;
+    this.paint(true, colorize(C.gray, '[*] '));
   }
 }
 
@@ -130,24 +163,28 @@ export const log = {
     minLevel = l;
   },
 
-  debug(msg: string, extra?: unknown): void {
-    if (minLevel !== 'debug') return;
+  /** Get the current minimum log level. */
+  getLevel(): Level {
+    return minLevel;
+  },
+
+  debug(msg: string, ...extra: unknown[]): void {
     emit(colorize(C.gray, `[D] ${msg}`), extra, 'debug');
   },
 
-  info(msg: string, extra?: unknown): void {
+  info(msg: string, ...extra: unknown[]): void {
     emit(`${colorize(C.blue, '[*] ')}${msg}`, extra, 'info');
   },
 
-  success(msg: string, extra?: unknown): void {
+  success(msg: string, ...extra: unknown[]): void {
     emit(`${colorize(C.green, '[+] ')}${msg}`, extra, 'success');
   },
 
-  warn(msg: string, extra?: unknown): void {
+  warn(msg: string, ...extra: unknown[]): void {
     emit(`${colorize(C.yellow, '[!] ')}${msg}`, extra, 'warn');
   },
 
-  error(msg: string, extra?: unknown): void {
+  error(msg: string, ...extra: unknown[]): void {
     emit(`${colorize(C.red, '[-] ')}${msg}`, extra, 'error');
   },
 

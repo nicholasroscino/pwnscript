@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type StdioOptions } from 'child_process';
-import { readSync, writeSync } from 'fs';
-import { Tube, sleepSync } from './tube';
+import { Tube } from './tube';
+import { sleepSync, tryReadSync, tryWriteSync } from './sync';
 
 export interface ProcessOptions {
   args?: string[];
@@ -29,29 +29,31 @@ export interface ProcessOptions {
 export class ProcessTube<Async extends boolean = false> extends Tube<Async> {
   readonly pid: number;
   private readonly child: ChildProcess;
+  private readonly mergeStderr: boolean;
   private exited = false;
+  private stdoutEof = false;
+  private stderrEof = false;
 
   constructor(path: string, options: ProcessOptions = {}) {
     super({ async: options.async });
+    this.mergeStderr = options.stderr === 'merge';
     const stdio: StdioOptions = [
       'pipe',
       'pipe',
-      options.stderr === 'merge' || options.onStderrData ? 'pipe' : 'ignore',
+      this.mergeStderr || options.onStderrData ? 'pipe' : 'ignore',
     ];
     this.child = spawn(path, options.args ?? [], {
       cwd: options.cwd,
       env: options.env,
       stdio,
     });
-    this.pid = this.child.pid as number;
+    this.pid = this.child.pid ?? -1;
 
     this.child.on('error', (err) => {
       this._feedError(new Error(`process failed: ${err.message}`));
     });
 
-    this.child.on('close', (code, signal) => {
-      void code;
-      void signal;
+    this.child.on('close', () => {
       this.exited = true;
       this.feedEOF();
     });
@@ -68,7 +70,7 @@ export class ProcessTube<Async extends boolean = false> extends Tube<Async> {
 
     const stderrStream = this.child.stderr;
     if (stderrStream) {
-      const merge = options.stderr === 'merge';
+      const merge = this.mergeStderr;
       const hook = options.onStderrData;
       if (merge || hook) {
         stderrStream.on('data', (chunk: Buffer) => {
@@ -106,56 +108,86 @@ export class ProcessTube<Async extends boolean = false> extends Tube<Async> {
     // path is pwntools-like (blocking os.write), with stdout interleaved
     // while the pipe is full so echo-style targets cannot deadlock us.
     const inFd = this._stdinFd();
-    const outFd = this._syncFd();
     const rbuf = Buffer.allocUnsafe(0x10000);
     let off = 0;
     while (off < b.length) {
       let w: number;
       try {
-        w = writeSync(inFd, b, off, b.length - off, null);
+        w = tryWriteSync(inFd, b, off, b.length - off);
       } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (code === 'EPIPE') {
+        if ((e as NodeJS.ErrnoException).code === 'EPIPE') {
           throw new Error('process tube: stdin is closed (target may have exited)');
         }
-        if (code !== 'EAGAIN') throw e;
-        w = -1;
+        throw e;
       }
       if (w > 0) {
         off += w;
         continue;
       }
-      // stdin pipe full: drain child stdout while we wait
-      let got: number;
-      try {
-        got = readSync(outFd, rbuf, 0, rbuf.length, null);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EAGAIN') throw e;
-        got = -1;
-      }
-      if (got === 0) {
+      // stdin pipe full: drain child output while we wait
+      const status = this._pollSync(rbuf);
+      if (status === 'eof') {
         throw new Error('process tube: stdin is closed (target may have exited)');
       }
-      if (got > 0) this.feedData(rbuf.subarray(0, got));
-      else sleepSync(1);
+      if (status === 'empty') {
+        sleepSync(1);
+      }
     }
+  }
+
+  protected override _pollSync(buf: Buffer): 'data' | 'eof' | 'empty' {
+    if (!this.mergeStderr) {
+      return super._pollSync(buf);
+    }
+    let gotData = false;
+    if (!this.stdoutEof) {
+      const got = tryReadSync(this._syncFd(), buf);
+      if (got === 0) this.stdoutEof = true;
+      else if (got > 0) {
+        this.feedData(buf.subarray(0, got));
+        gotData = true;
+      }
+    }
+    if (!this.stderrEof) {
+      const errFd = this._stderrFd();
+      if (errFd === null) {
+        this.stderrEof = true;
+      } else {
+        const got = tryReadSync(errFd, buf);
+        if (got === 0) this.stderrEof = true;
+        else if (got > 0) {
+          this.feedData(buf.subarray(0, got));
+          gotData = true;
+        }
+      }
+    }
+    if (gotData) return 'data';
+    if (this.stdoutEof && this.stderrEof) return 'eof';
+    return 'empty';
   }
 
   /** Raw stdout fd for Tube's synchronous recv poll loop. */
   protected _syncFd(): number {
     const fd = (this.child.stdout as unknown as { _handle?: { fd?: number } } | null)
       ?._handle?.fd;
-    if (typeof fd !== 'number') {
+    if (typeof fd !== 'number' || fd < 0) {
       throw new Error('process tube: no readable fd on child stdout');
     }
     return fd;
+  }
+
+  /** Raw stderr fd when stderr is merged into the sync recv loop. */
+  private _stderrFd(): number | null {
+    const fd = (this.child.stderr as unknown as { _handle?: { fd?: number } } | null)
+      ?._handle?.fd;
+    return typeof fd === 'number' && fd >= 0 ? fd : null;
   }
 
   /** Raw stdin fd for the synchronous send path. */
   protected _stdinFd(): number {
     const fd = (this.child.stdin as unknown as { _handle?: { fd?: number } } | null)
       ?._handle?.fd;
-    if (typeof fd !== 'number') {
+    if (typeof fd !== 'number' || fd < 0) {
       throw new Error('process tube: no writable fd on child stdin');
     }
     return fd;

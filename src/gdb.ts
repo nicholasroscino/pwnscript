@@ -1,49 +1,9 @@
-import os from 'os';
+import path from 'path';
 import net from 'net';
-import { execPath, cwd } from 'process';
+import { cwd } from 'process';
 import { spawn } from 'child_process';
 import { log } from './log';
 import { ProcessTube, type ProcessOptions } from './tubes/process';
-
-/**
- * gdb integration, pwntools-style.
- *
- * Terminal launching must be configured explicitly (there is no portable way
- * to open a visible terminal on Linux — pwntools makes you set context.terminal,
- * we do the same with gdb.terminal):
- *
- *   gdb.terminal = ['alacritty', '-e'];        // executes gdb directly
- *   gdb.terminal = ['tmux', 'new-session', '-d', '-s', 'name'];  // tmux joins args into a shell command
- *   gdb.terminal = ['gnome-terminal', '--'];
- *
- * How local debug works (mirrors pwntools): the target is NOT spawned directly
- * by us. Instead we spawn `gdbserver --multi <target>` with our own pipes as
- * its stdio and have gdb connect over a localhost socket, in the terminal the
- * user configured. debug() resolves only once gdb has actually connected to
- * gbdserver (detected on gdbserver's stderr, which is captured internally and
- * never mixed into the tube's data). Two consequences:
- *
- *  1. No ptrace/Yama headaches: gdbserver (not gdb) creates the target, so
- *     `ptrace_scope=1` "operation not permitted" never appears.
- *  2. Perfect pause-until-attached: gdbserver creates the process and leaves
- *     it stopped at its first instruction until gdb connects and the script's
- *     `continue` runs it — you cannot miss early execution.
- *
- * The returned tube is connected through gdbserver's stdio to the target, and
- * gdb just sits in its own terminal alongside it.
- */
-export const gdb = {
-  /** Terminal template: [command, ...args], with the gdb command appended. */
-  terminal: null as string[] | null,
-  /**
-   * Which gdb binary to launch. Plain gdb loads ~/.gdbinit as usual, so a
-   * pwndbg/gef configured there works without touching anything. You can also
-   * point this at a full drop-in like the pwndbg portable launcher
-   * (`gdb.executable = 'pwndbg'`, or an absolute path), which is a self
-   * contained gdb with pwndbg preloaded.
-   */
-  executable: 'gdb',
-};
 
 export interface GdbOptions extends ProcessOptions {}
 
@@ -67,8 +27,12 @@ export async function debug(
   gdbscript?: string,
   options: GdbOptions = {},
 ): Promise<ProcessTube<boolean>> {
+  // Validate terminal config before allocating a port or spawning gdbserver so
+  // we never leave an orphaned gdbserver process behind on misconfiguration.
+  requireTerminal();
+
   const port = await findFreePort();
-  const absolute = target.startsWith('/') ? target : `${cwd()}/${target}`;
+  const absolute = path.resolve(options.cwd ?? cwd(), target);
   const gdbLines = buildGdbScriptLines(absolute, port, gdbscript);
 
   // Wiring mirrors pwntools: --multi keeps gdbserver alive for the whole
@@ -78,8 +42,8 @@ export async function debug(
   // can race the startup — after it, transport behaves exactly like a plain
   // process tube.
   let resolveGdbConnected!: () => void;
-  const gdbConnected = new Promise<void>((res) => {
-    resolveGdbConnected = res;
+  const gdbConnected = new Promise<'connected'>((res) => {
+    resolveGdbConnected = () => res('connected');
   });
   let seenStderr = '';
   const io = new ProcessTube('gdbserver', {
@@ -109,18 +73,37 @@ export async function debug(
   log.info(`gdb connects to gdbserver on localhost:${port} in your configured terminal`);
 
   // debug() must not return before gdb is attached: the target sits stopped at
-  // its first instruction until the gdbscript's `continue`, so there is
-  // nothing to interact with before this anyway. If the signal never arrives
-  // (e.g. a gdbserver version printing it elsewhere), warn and return
-  // regardless — launchTerminal errors are also logged.
-  const connected = await Promise.race([
-    gdbConnected,
-    new Promise<'timeout'>((res) => setTimeout(() => res('timeout'), 30_000)),
-  ]);
-  if (connected === 'timeout') {
-    log.warn('gdb did not connect within 30s — is gdb.terminal set correctly? returning the tube anyway');
+  // its first instruction until the gdbscript's `continue`. If gdbserver exits
+  // early (e.g. target binary missing or cannot be executed), fail fast instead
+  // of hanging for 30s.
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<'timeout'>((res) => {
+    timer = setTimeout(() => res('timeout'), 30_000);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  const exitedPromise = io.wait().then(() => 'exited' as const);
+
+  let outcome: 'connected' | 'timeout' | 'exited';
+  try {
+    outcome = await Promise.race([gdbConnected, exitedPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  log.debug('gdb attached; target continues from the gdbscript; send/recv now reliable');
+
+  if (outcome === 'exited') {
+    io.close();
+    const detail = seenStderr.trim();
+    throw new Error(
+      detail
+        ? `gdbserver exited before gdb connected:\n${detail}`
+        : 'gdbserver exited before gdb connected',
+    );
+  }
+  if (outcome === 'timeout') {
+    log.warn('gdb did not connect within 30s — is gdb.terminal set correctly? returning the tube anyway');
+  } else {
+    log.debug('gdb attached; target continues from the gdbscript; send/recv now reliable');
+  }
   return io;
 }
 
@@ -130,17 +113,60 @@ export async function debug(
  *
  * Note: with Yama (ptrace_scope >= 1 on many distros) attaching to a process
  * that is NOT gdb's child fails with "Operation not permitted". If you need
- * this path, set kernel.yama.ptrace_scope=0 or use debug() (gdbserver-based).
+ * this path, set kernel.yama.ptrace_scope=0 or use gdb.debug() (gdbserver-based).
  */
 export function attach(targetpid: number, gdbscript?: string): void {
-  const lines: string[] = [`attach ${targetpid}`];
-  if (gdbscript) lines.push(...gdbscript.split(/\r?\n/));
+  const lines: string[] = [];
+  if (gdbscript) {
+    for (const line of gdbscript.split(/\r?\n/)) {
+      if (line.trim().length > 0) lines.push(line);
+    }
+  }
   if (!lastNonEmptyIsContinue(gdbscript)) lines.push('continue');
   const gdbArgs = [gdb.executable, '-q', '-p', String(targetpid), ...lines.flatMap((l) => ['-ex', l])];
   launchTerminal(gdbArgs);
 }
 
+/**
+ * gdb integration, pwntools-style.
+ *
+ * Terminal launching must be configured explicitly (there is no portable way
+ * to open a visible terminal on Linux — pwntools makes you set context.terminal,
+ * we do the same with gdb.terminal):
+ *
+ *   gdb.terminal = ['alacritty', '-e'];        // executes gdb directly
+ *   gdb.terminal = ['tmux', 'new-session', '-d', '-s', 'name'];  // tmux joins args into a shell command
+ *   gdb.terminal = ['gnome-terminal', '--'];
+ */
+export const gdb = {
+  /** Terminal template: [command, ...args], with the gdb command appended. */
+  terminal: null as string[] | null,
+  /**
+   * Which gdb binary to launch. Plain gdb loads ~/.gdbinit as usual, so a
+   * pwndbg/gef configured there works without touching anything. You can also
+   * point this at a full drop-in like the pwndbg portable launcher
+   * (`gdb.executable = 'pwndbg'`, or an absolute path), which is a self
+   * contained gdb with pwndbg preloaded.
+   */
+  executable: 'gdb',
+  debug,
+  attach,
+};
+
 /* ------------------------------- internals ------------------------------- */
+
+function requireTerminal(): string[] {
+  if (!gdb.terminal || gdb.terminal.length === 0) {
+    throw new Error(
+      'gdb.terminal is not configured. Set it explicitly, pwntools-style, e.g.\n' +
+        "  gdb.terminal = ['alacritty', '-e']\n" +
+        "  gdb.terminal = ['tmux', 'new-session', '-d', '-s', 'name']\n" +
+        "  gdb.terminal = ['tmux', 'splitw', '-h']\n" +
+        "  gdb.terminal = ['gnome-terminal', '--']",
+    );
+  }
+  return gdb.terminal;
+}
 
 function buildGdbScriptLines(absoluteTarget: string, port: number, gdbscript?: string): string[] {
   const lines: string[] = [
@@ -161,7 +187,11 @@ function buildGdbScriptLines(absoluteTarget: string, port: number, gdbscript?: s
     'set follow-fork-mode parent',
     'set detach-on-fork on',
   ];
-  if (gdbscript) lines.push(...gdbscript.split(/\r?\n/));
+  if (gdbscript) {
+    for (const line of gdbscript.split(/\r?\n/)) {
+      if (line.trim().length > 0) lines.push(line);
+    }
+  }
   if (!lastNonEmptyIsContinue(gdbscript)) lines.push('continue');
   return lines;
 }
@@ -182,24 +212,12 @@ function lastNonEmptyIsContinue(gdbscript?: string): boolean {
  * - direct-exec (alacritty -e, xterm -e, gnome-terminal --, konsole -e):
  *   the gdb argv is appended as-is.
  * - tmux: `tmux` joins the remaining args and runs them via `sh -c`, so
- *   args containing spaces must be shell-quoted. We quote any gdb arg with
- *   whitespace before handing it to tmux.
+ *   args containing spaces or shell metacharacters must be shell-quoted.
  */
 function launchTerminal(gdbArgs: string[]): void {
-  if (!gdb.terminal || gdb.terminal.length === 0) {
-    throw new Error(
-      'gdb.terminal is not configured. Set it explicitly, pwntools-style, e.g.\n' +
-        "  gdb.terminal = ['alacritty', '-e']\n" +
-        "  gdb.terminal = ['tmux', 'new-session', '-d', '-s', 'name']\n" +
-        "  gdb.terminal = ['tmux', 'splitw', '-h']\n" +
-        "  gdb.terminal = ['gnome-terminal', '--']",
-    );
-  }
-  const terminal = gdb.terminal;
+  const terminal = requireTerminal();
   const isTmux = terminal[0] === 'tmux' || terminal[0].endsWith('/tmux');
-  const tail = isTmux
-    ? [shellQuoteJoin(gdbArgs)]
-    : gdbArgs;
+  const tail = isTmux ? [shellQuoteJoin(gdbArgs)] : gdbArgs;
   const fullCommand = [...terminal, ...tail];
   log.debug(`launching terminal: ${fullCommand.join(' ')}`);
   const [termCmd] = fullCommand;
@@ -215,14 +233,18 @@ function launchTerminal(gdbArgs: string[]): void {
       log.error(`failed to launch gdb terminal (${err.message})`);
     });
   } catch (err) {
-    log.error(`failed to spawn gdb terminal`, String(err));
+    log.error('failed to spawn gdb terminal', String(err));
   }
 }
 
 /** POSIX-style single-quote join (for tmux's sh -c command construction). */
-function shellQuoteJoin(args: string[]): string {
+export function shellQuoteJoin(args: string[]): string {
   return args
-    .map((a) => (/\s/.test(a) ? `'${a.replace(/'/g, `'\\''`)}'` : a))
+    .map((a) => {
+      if (a.length === 0) return "''";
+      if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(a)) return a;
+      return `'${a.replace(/'/g, `'\\''`)}'`;
+    })
     .join(' ');
 }
 
@@ -243,6 +265,3 @@ function findFreePort(): Promise<number> {
     });
   });
 }
-
-/** Referenced so the compiler keeps @types/node's os module wired (tmpdir used above). */
-void execPath;

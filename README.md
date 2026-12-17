@@ -16,7 +16,7 @@ npm test        # node --test (built target + real binaries + real gdb/tmux)
 ```ts
 import { process, remote, p32, p64, u64, gdb, Elf, log } from 'pwnscript';
 
-const io = await process('./vuln');            // or: remote('127.0.0.1', 1337)
+const io = process('./vuln');                  // or: await remote('127.0.0.1', 1337)
 log.info('connected');
 io.send(p64(0xdeadbeefcafebaben));             // tube I/O is sync by default
 io.recvuntil('Give me: ');
@@ -43,7 +43,7 @@ interface Tube {
   close(): void;
 }
 
-const io = await process('./vuln');      // spawn is async; everything after is sync
+const io = process('./vuln');            // sync by default; remote() is async
 io.send(p64(0xdeadbeefcafebaben));
 const leak = io.recvuntil('Give me: ');
 ```
@@ -52,7 +52,7 @@ Prefer Promise-style I/O (e.g. in a web backend or concurrent script)? Opt in
 per tube with `{ async: true }`; your old `await`s keep working:
 
 ```ts
-const io = await process('./vuln', [], { async: true });
+const io = process('./vuln', [], { async: true });
 const line = await io.recvline();
 ```
 
@@ -158,7 +158,7 @@ elf.header.endian          // 'le' | 'be'
 elf.header.entry           // bigint
 elf.sections               // Map<string, SectionHeader>
 elf.symbols                // Map<string, bigint> — .symtab, or .dynsym if stripped
-elf.get('.got')            // sectionHeader.shortcut
+elf.getSection('.got')     // sectionHeader shortcut
 elf.got                    // Map<string, bigint> — the reliable primitive
 elf.plt                    // Map<string, bigint> — best-effort stub addresses
 elf.sectionBytes('.rodata')

@@ -1,4 +1,4 @@
-import type { BinReader } from './reader';
+import { readCString, type BinReader } from './reader';
 import type { ElfHeader, SectionHeader, Symbol, Reloc } from './types';
 
 /* ELF64 struct parsers. Field widths per the ELF64 spec:
@@ -88,18 +88,17 @@ export function parseSymbols64(symBytes: Buffer, strBytes: Buffer, endian: 'le' 
     const off = i * 24;
     const nameIdx = u32(symBytes, off);
     const stInfo = symBytes.readUInt8(off + 4);
-    const stOther = symBytes.readUInt8(off + 5);
     const shndx = u16(symBytes, off + 6);
     const value = u64(symBytes, off + 8);
     const size = u64(symBytes, off + 16);
-    const name = readName(strBytes, nameIdx);
+    const name = readCString(strBytes, nameIdx);
     syms.push({
       name,
       value,
       size,
-      bind: stInfo & 0x0f,
-      type: stInfo >> 4,
-      shndx: stOther,
+      bind: stInfo >> 4,
+      type: stInfo & 0x0f,
+      shndx,
     });
   }
   return syms;
@@ -109,7 +108,6 @@ export function parseSymbols64(symBytes: Buffer, strBytes: Buffer, endian: 'le' 
 export function parseRelocs64(bytes: Buffer, withAddend: boolean, endian: 'le' | 'be'): Reloc[] {
   const stride = withAddend ? 24 : 16;
   const be = endian === 'be';
-  const u32 = (b: Buffer, off: number): number => (be ? b.readUInt32BE(off) : b.readUInt32LE(off));
   const u64 = (b: Buffer, off: number): bigint => (be ? b.readBigUInt64BE(off) : b.readBigUInt64LE(off));
   const count = Math.floor(bytes.length / stride);
   const rels: Reloc[] = [];
@@ -124,11 +122,4 @@ export function parseRelocs64(bytes: Buffer, withAddend: boolean, endian: 'le' |
     });
   }
   return rels;
-}
-
-function readName(strBytes: Buffer, idx: number): string {
-  if (idx >= strBytes.length) return '';
-  let end = strBytes.indexOf(0, idx);
-  if (end === -1) end = strBytes.length;
-  return strBytes.subarray(idx, end).toString('latin1');
 }
