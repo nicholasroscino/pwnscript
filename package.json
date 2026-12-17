@@ -4,13 +4,21 @@
   "description": "Lightweight pwntools-inspired exploitation library for TypeScript/Node (Linux x86_64)",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test test/*.test.js"
+    "test": "npm run build && node --test test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "keywords": [
     "pwn",
@@ -19,7 +27,19 @@
     "pwntools",
     "tubes"
   ],
+  "author": "Nicholas",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicholasroscino/pwnscript.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nicholasroscino/pwnscript/issues"
+  },
+  "homepage": "https://github.com/nicholasroscino/pwnscript#readme",
+  "os": [
+    "linux"
+  ],
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
